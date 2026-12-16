@@ -10,14 +10,11 @@ const GitConfigScript = preload("res://addons/godot_git/git_config.gd")
 
 const GITHUB_API := "https://api.github.com"
 const GITHUB_WEB := "https://github.com"
-const USER_AGENT := "GodotGitRU/1.0 (Godot-4.8)"
+const USER_AGENT_API := "GodotGitRU/1.0 (Godot-4.8)"
+const USER_AGENT_GIT := "git/2.43.0 (GodotGitRU)"
 
 
-# ==============================================================================
-# ПОТОКОБЕЗОПАСНЫЙ HTTPCLIENT (TLS, CHUNKED, РЕДИРЕКТЫ)
-# ==============================================================================
-
-func http_request(method: int, url: String, extra_headers: PackedStringArray = PackedStringArray(), body: PackedByteArray = PackedByteArray(), timeout_ms: int = 35000, redirects_left: int = 5) -> Dictionary:
+func http_request(method: int, url: String, extra_headers: PackedStringArray = PackedStringArray(), body: PackedByteArray = PackedByteArray(), timeout_ms: int = 35000, redirects_left: int = 5, user_agent: String = USER_AGENT_API) -> Dictionary:
 	var parsed := _parse_url(url)
 	if not bool(parsed["ok"]):
 		return parsed
@@ -44,7 +41,7 @@ func http_request(method: int, url: String, extra_headers: PackedStringArray = P
 		return {"ok": false, "status": 0, "error": "Соединение разорвано (%s)" % host}
 
 	var headers := PackedStringArray([
-		"User-Agent: " + USER_AGENT,
+		"User-Agent: " + user_agent,
 		"Accept-Encoding: identity",
 		"Connection: close",
 	])
@@ -94,7 +91,7 @@ func http_request(method: int, url: String, extra_headers: PackedStringArray = P
 				next_headers.append(h)
 			var next_method := HTTPClient.METHOD_GET if resp_code in [301, 302, 303] else method
 			var next_body := PackedByteArray() if next_method == HTTPClient.METHOD_GET else body
-			return http_request(next_method, loc, next_headers, next_body, timeout_ms, redirects_left - 1)
+			return http_request(next_method, loc, next_headers, next_body, timeout_ms, redirects_left - 1, user_agent)
 
 	return {"ok": resp_code >= 200 and resp_code < 300, "status": resp_code, "headers": resp_headers, "body": resp_body}
 
@@ -167,16 +164,19 @@ static func _api_error(resp: Dictionary) -> String:
 
 
 # ==============================================================================
-# GIT SMART HTTP(S): PKT-LINE, SIDE-BAND-64K, CLONE, FETCH, PUSH
+# GIT SMART HTTP(S): PKT-LINE (ЧЕРЕЗ ЧИСТЫЕ БАЙТЫ), SIDE-BAND-64K, FETCH, PUSH
 # ==============================================================================
 
-static func pkt_line(text: String) -> PackedByteArray:
-	var payload := text.to_utf8_buffer()
+static func pkt_line_raw(payload: PackedByteArray) -> PackedByteArray:
 	var hdr := ("%04x" % (payload.size() + 4)).to_ascii_buffer()
 	var out := PackedByteArray()
 	out.append_array(hdr)
 	out.append_array(payload)
 	return out
+
+
+static func pkt_line(text: String) -> PackedByteArray:
+	return pkt_line_raw(text.to_utf8_buffer())
 
 
 static func pkt_flush() -> PackedByteArray:
@@ -203,11 +203,11 @@ static func parse_pkt_lines(data: PackedByteArray) -> Array[Dictionary]:
 func discover_refs(remote_url: String, service: String, token: String) -> Dictionary:
 	var base := remote_url.trim_suffix("/")
 	var url := "%s/info/refs?service=%s" % [base, service]
-	var resp := http_request(HTTPClient.METHOD_GET, url, _git_auth_header(token))
+	var resp := http_request(HTTPClient.METHOD_GET, url, _git_auth_header(token), PackedByteArray(), 35000, 5, USER_AGENT_GIT)
 	if not bool(resp["ok"]):
 		var msg := "Ошибка доступа к репозиторию (HTTP %d)" % int(resp.get("status", 0))
 		if int(resp.get("status", 0)) in [401, 403]:
-			msg = "Нет доступа к приватному репозиторию — проверьте вход в GitHub"
+			msg = "Нет доступа к репозиторию — проверьте права токена"
 		return {"ok": false, "error": str(resp.get("error", msg)), "status": int(resp.get("status", 0))}
 
 	var pkts := parse_pkt_lines(resp["body"] as PackedByteArray)
@@ -220,24 +220,27 @@ func discover_refs(remote_url: String, service: String, token: String) -> Dictio
 		if bool(pkt["flush"]):
 			continue
 		var pkt_data: PackedByteArray = pkt["data"]
-		var line: String = pkt_data.get_string_from_utf8().strip_edges()
+		var nul_pos := pkt_data.find(0)
+		var head_bytes := pkt_data if nul_pos < 0 else pkt_data.slice(0, nul_pos)
+		var line := head_bytes.get_string_from_utf8().strip_edges()
+
 		if line.begins_with("# service="):
 			seen_service_hdr = true
 			continue
 		if not seen_service_hdr and line.is_empty():
 			continue
-		var nul: int = line.find("\u0000")
-		if nul >= 0:
-			var cap_str: String = line.substr(nul + 1)
-			line = line.substr(0, nul)
+
+		if nul_pos >= 0:
+			var cap_str := pkt_data.slice(nul_pos + 1).get_string_from_utf8().strip_edges()
 			caps = cap_str.split(" ", false)
 			for c in caps:
 				if c.begins_with("symref=HEAD:"):
 					head_symref = c.substr(12)
-		var sp: int = line.find(" ")
+
+		var sp := line.find(" ")
 		if sp == 40:
-			var oid: String = line.substr(0, 40)
-			var ref: String = line.substr(41).strip_edges()
+			var oid := line.substr(0, 40)
+			var ref := line.substr(41).strip_edges()
 			if not ref.ends_with("^{}"):
 				refs[ref] = oid
 
@@ -269,7 +272,7 @@ func fetch_remote(core: GitCoreScript, remote_url: String, token: String, branch
 
 	if not wants.is_empty():
 		var req := PackedByteArray()
-		var caps := "multi_ack_detailed side-band-64k ofs-delta agent=godot-git/1.0"
+		var caps := "multi_ack_detailed side-band-64k ofs-delta agent=git/2.43.0"
 		for i in wants.size():
 			if i == 0:
 				req.append_array(pkt_line("want %s %s\n" % [wants[i], caps]))
@@ -296,9 +299,10 @@ func fetch_remote(core: GitCoreScript, remote_url: String, token: String, branch
 		headers.append("Content-Type: application/x-git-upload-pack-request")
 		headers.append("Accept: application/x-git-upload-pack-result")
 		var post_url := remote_url.trim_suffix("/") + "/git-upload-pack"
-		var resp := http_request(HTTPClient.METHOD_POST, post_url, headers, req, 60000)
+		var resp := http_request(HTTPClient.METHOD_POST, post_url, headers, req, 60000, 5, USER_AGENT_GIT)
 		if not bool(resp["ok"]):
-			return {"ok": false, "error": "Ошибка скачивания объектов (HTTP %d)" % int(resp.get("status", 0))}
+			var body_err := (resp.get("body", PackedByteArray()) as PackedByteArray).get_string_from_utf8().strip_edges().substr(0, 180)
+			return {"ok": false, "error": "Ошибка скачивания объектов (HTTP %d) %s" % [int(resp.get("status", 0)), body_err]}
 
 		var pack_bytes := PackedByteArray()
 		var err_msg := ""
@@ -374,6 +378,7 @@ func push_branch(core: GitCoreScript, remote_url: String, token: String, branch:
 	if not bool(disc["ok"]):
 		return disc
 	var remote_refs: Dictionary = disc["refs"]
+	var server_caps: PackedStringArray = disc.get("capabilities", PackedStringArray())
 	var old_oid := str(remote_refs.get(local_ref, GitCoreScript.ZERO_OID))
 
 	if old_oid == local_oid:
@@ -381,7 +386,7 @@ func push_branch(core: GitCoreScript, remote_url: String, token: String, branch:
 
 	if old_oid != GitCoreScript.ZERO_OID and not force:
 		if not core.object_exists(old_oid):
-			return {"ok": false, "need_pull": true, "error": "На сервере есть новые коммиты — сначала нажмите Получить (Pull)"}
+			return {"ok": false, "need_pull": true, "error": "На сервере есть новые коммиты — сначала нажмите Pull"}
 		if core.find_lca(local_oid, old_oid) != old_oid:
 			return {"ok": false, "need_pull": true, "error": "История разошлась с сервером — выполните Pull или Force Push"}
 
@@ -393,17 +398,31 @@ func push_branch(core: GitCoreScript, remote_url: String, token: String, branch:
 	var obj_oids: PackedStringArray = core.collect_missing_objects(local_oid, known_tips)
 	var pack_bytes: PackedByteArray = core.build_packfile(obj_oids)
 
+	# Строим команду strictly через PackedByteArray + байт 0x00 (без \u0000 в String!)
+	var cap_list := "report-status"
+	if server_caps.has("side-band-64k"):
+		cap_list += " side-band-64k"
+	cap_list += " agent=git/2.43.0\n"
+
+	var cmd := PackedByteArray()
+	cmd.append_array(("%s %s %s" % [old_oid, local_oid, local_ref]).to_utf8_buffer())
+	cmd.append(0)
+	cmd.append_array(cap_list.to_utf8_buffer())
+
 	var req := PackedByteArray()
-	req.append_array(pkt_line("%s %s %s\u0000report-status side-band-64k agent=godot-git/1.0\n" % [old_oid, local_oid, local_ref]))
+	req.append_array(pkt_line_raw(cmd))
 	req.append_array(pkt_flush())
 	req.append_array(pack_bytes)
 
 	var headers := _git_auth_header(token)
 	headers.append("Content-Type: application/x-git-receive-pack-request")
 	headers.append("Accept: application/x-git-receive-pack-result")
-	var resp := http_request(HTTPClient.METHOD_POST, remote_url.trim_suffix("/") + "/git-receive-pack", headers, req, 90000)
+	var post_url := remote_url.trim_suffix("/") + "/git-receive-pack"
+	var resp := http_request(HTTPClient.METHOD_POST, post_url, headers, req, 90000, 5, USER_AGENT_GIT)
 	if not bool(resp["ok"]):
-		return {"ok": false, "error": "Ошибка отправки Push (HTTP %d)" % int(resp.get("status", 0))}
+		var body_err := (resp.get("body", PackedByteArray()) as PackedByteArray).get_string_from_utf8().strip_edges().substr(0, 220)
+		var extra := (": " + body_err) if not body_err.is_empty() else ""
+		return {"ok": false, "error": "Ошибка отправки Push (HTTP %d)%s" % [int(resp.get("status", 0)), extra]}
 
 	var report_txt := ""
 	for pkt in parse_pkt_lines(resp["body"] as PackedByteArray):

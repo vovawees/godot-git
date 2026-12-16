@@ -130,6 +130,8 @@ static func _w32_be(buf: PackedByteArray, off: int, v: int) -> void:
 
 
 static func zlib_compress(data: PackedByteArray) -> PackedByteArray:
+	if data.is_empty():
+		return PackedByteArray([0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01])
 	return data.compress(FileAccess.COMPRESSION_DEFLATE)
 
 
