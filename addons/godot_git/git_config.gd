@@ -52,8 +52,8 @@ var github_avatar_url: String = ""
 var oauth_client_id: String = ""
 
 var auto_fetch_enabled: bool = true
-var auto_fetch_interval_sec: int = 120
-var auto_pull_when_clean: bool = false
+var auto_fetch_interval_sec: int = 20
+var auto_pull_when_clean: bool = true
 var auto_bootstrap_zip: bool = true
 var auto_check_updates: bool = true
 var shallow_depth_mobile: int = 1
@@ -118,8 +118,8 @@ func load_private() -> void:
 	oauth_client_id = str(cfg.get_value("auth", "oauth_client_id", ""))
 
 	auto_fetch_enabled = bool(cfg.get_value("sync", "auto_fetch_enabled", true))
-	auto_fetch_interval_sec = maxi(30, int(cfg.get_value("sync", "auto_fetch_interval_sec", 120)))
-	auto_pull_when_clean = bool(cfg.get_value("sync", "auto_pull_when_clean", false))
+	auto_fetch_interval_sec = maxi(10, int(cfg.get_value("sync", "auto_fetch_interval_sec", 20)))
+	auto_pull_when_clean = bool(cfg.get_value("sync", "auto_pull_when_clean", true))
 	auto_bootstrap_zip = bool(cfg.get_value("sync", "auto_bootstrap_zip", true))
 	auto_check_updates = bool(cfg.get_value("sync", "auto_check_updates", true))
 	shallow_depth_mobile = maxi(0, int(cfg.get_value("sync", "shallow_depth_mobile", 1)))
@@ -412,3 +412,42 @@ func clear_logs() -> void:
 	_log_mutex.lock()
 	logs.clear()
 	_log_mutex.unlock()
+
+static func generate_smart_commit_message(st: Dictionary) -> String:
+	var staged: Array = st.get("staged", [])
+	var items: Array = staged if not staged.is_empty() else ((st.get("unstaged", []) as Array) + (st.get("untracked", []) as Array))
+	if items.is_empty():
+		return "Обновление проекта"
+	if items.size() == 1:
+		var it: Dictionary = items[0]
+		var fname := str(it.get("path", "")).get_file()
+		var code := str(it.get("status", "M"))
+		if code == "A" or code == "?":
+			return "Добавлен %s" % fname
+		if code == "D":
+			return "Удалён %s" % fname
+		return "Обновлён %s" % fname
+
+	var has_gd := false
+	var has_tscn := false
+	var has_assets := false
+	var names := PackedStringArray()
+	for raw in items:
+		var d: Dictionary = raw
+		var p := str(d.get("path", ""))
+		var ext := p.get_extension().to_lower()
+		if ext == "gd": has_gd = true
+		elif ext == "tscn": has_tscn = true
+		elif ext in ["png", "webp", "jpg", "ogg", "wav", "mp3", "glb", "tres", "res"]: has_assets = true
+		if names.size() < 3:
+			names.append(p.get_file())
+
+	var prefix := "Обновление"
+	if has_gd and has_tscn: prefix = "Скрипты и сцены"
+	elif has_gd and not has_assets: prefix = "Скрипты"
+	elif has_tscn and not has_gd: prefix = "Сцены"
+	elif has_assets and not has_gd and not has_tscn: prefix = "Ресурсы и ассеты"
+
+	if items.size() <= 3:
+		return "%s: %s" % [prefix, ", ".join(names)]
+	return "%s (%d ф.): %s, %s и др." % [prefix, items.size(), names[0], names[1]]
